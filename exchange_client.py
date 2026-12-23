@@ -27,10 +27,11 @@ class GateSpotClient:
     """Wrapper around ccxt.gate configured for Gate.io spot trading."""
 
     def __init__(self, dry_run: bool | None = None) -> None:
-        self.dry_run = config.DRY_RUN if dry_run is None else dry_run
+        self.dry_run = config.DRY_RUN if dry_run is None else bool(dry_run)
         self.api_key = getattr(config, "GATE_API_KEY", "") or ""
         self.secret_key = getattr(config, "GATE_SECRET_KEY", "") or ""
         self.client = self._build_client()
+        self._markets_loaded = False
 
     def _build_client(self) -> ccxt.gate:
         params: dict[str, Any] = {
@@ -47,10 +48,24 @@ class GateSpotClient:
             params["secret"] = self.secret_key
         return ccxt.gate(params)
 
+    def ensure_markets(self, reload: bool = False) -> dict[str, Any]:
+        if reload or not self._markets_loaded:
+            markets = fetch_with_retry(lambda: self.client.load_markets(reload=reload))
+            self._markets_loaded = True
+            return markets
+        return self.client.markets
+
     def load_markets(self, reload: bool = False) -> dict[str, Any]:
-        return fetch_with_retry(lambda: self.client.load_markets(reload=reload))
+        return self.ensure_markets(reload=reload)
+
+    def fetch_ohlcv(self, symbol: str, timeframe: str = "15m", limit: int = 60) -> list:
+        self.ensure_markets()
+        return fetch_with_retry(
+            lambda: self.client.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+        )
 
     def get_ticker_price(self, symbol: str) -> float:
+        self.ensure_markets()
         ticker = fetch_with_retry(lambda: self.client.fetch_ticker(symbol))
         last = ticker.get("last") if ticker else None
         if last is None:
@@ -75,9 +90,9 @@ class GateSpotClient:
         state: dict[str, Any] | None = None,
         dry_run: bool | None = None,
     ) -> float:
-        effective_dry_run = self.dry_run if dry_run is None else dry_run
+        effective_dry_run = self.dry_run if dry_run is None else bool(dry_run)
         cap = float(getattr(config, "MAX_TOTAL_ALLOCATION_USDT", 100.0))
-        spent = float((state or {}).get("total_spent_usdt", 0.0))
+        spent = float((state or {}).get("total_spent_usdt", 0.0) or 0.0)
         remaining_cap = max(0.0, cap - spent)
 
         if effective_dry_run or not self.api_key:
@@ -86,30 +101,53 @@ class GateSpotClient:
         free_usdt = self.get_free_balance("USDT")
         return min(remaining_cap, free_usdt)
 
-    def create_market_buy(self, symbol: str, usdt_amount: float) -> dict[str, Any]:
-        if self.dry_run:
+    def create_market_buy(
+        self,
+        symbol: str,
+        usdt_amount: float,
+        dry_run: bool | None = None,
+    ) -> dict[str, Any]:
+        effective_dry_run = self.dry_run if dry_run is None else bool(dry_run)
+        amount = float(usdt_amount)
+        if effective_dry_run:
             return {
                 "id": "dry-run-buy",
                 "symbol": symbol,
                 "side": "buy",
-                "cost": float(usdt_amount),
+                "cost": amount,
                 "status": "dry_run",
             }
+        self.ensure_markets()
+        if hasattr(self.client, "create_market_buy_order_with_cost"):
+            return fetch_with_retry(
+                lambda: self.client.create_market_buy_order_with_cost(symbol, amount)
+            )
         return fetch_with_retry(
-            lambda: self.client.create_market_buy_order_with_cost(symbol, usdt_amount)
+            lambda: self.client.create_order(
+                symbol, "market", "buy", amount, None, {"createMarketBuyRequiresPrice": False}
+            )
         )
 
-    def create_market_sell(self, symbol: str, base_amount: float) -> dict[str, Any]:
-        if self.dry_run:
+    def create_market_sell(
+        self,
+        symbol: str,
+        base_amount: float,
+        dry_run: bool | None = None,
+    ) -> dict[str, Any]:
+        effective_dry_run = self.dry_run if dry_run is None else bool(dry_run)
+        qty = float(base_amount)
+        if effective_dry_run:
             return {
                 "id": "dry-run-sell",
                 "symbol": symbol,
                 "side": "sell",
-                "amount": float(base_amount),
+                "amount": qty,
                 "status": "dry_run",
             }
+        self.ensure_markets()
+        qty_str = self.client.amount_to_precision(symbol, qty)
         return fetch_with_retry(
-            lambda: self.client.create_market_sell_order(symbol, base_amount)
+            lambda: self.client.create_market_sell_order(symbol, float(qty_str))
         )
 
 
@@ -119,6 +157,19 @@ def create_gate_spot_client(dry_run: bool | None = None) -> ccxt.gate:
 
 def create_exchange(dry_run: bool | None = None) -> GateSpotClient:
     return GateSpotClient(dry_run=dry_run)
+
+
+def fetch_ohlcv(
+    exchange: GateSpotClient | ccxt.gate,
+    symbol: str,
+    timeframe: str = "15m",
+    limit: int = 60,
+) -> list:
+    if isinstance(exchange, GateSpotClient):
+        return exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    return fetch_with_retry(
+        lambda: exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    )
 
 
 def get_ticker_price(exchange: GateSpotClient | ccxt.gate, symbol: str) -> float:
@@ -139,9 +190,9 @@ def get_available_usdt(
     if isinstance(exchange, GateSpotClient):
         return exchange.get_available_usdt(state=state, dry_run=dry_run)
 
-    effective_dry_run = config.DRY_RUN if dry_run is None else dry_run
+    effective_dry_run = config.DRY_RUN if dry_run is None else bool(dry_run)
     cap = float(getattr(config, "MAX_TOTAL_ALLOCATION_USDT", 100.0))
-    spent = float((state or {}).get("total_spent_usdt", 0.0))
+    spent = float((state or {}).get("total_spent_usdt", 0.0) or 0.0)
     remaining_cap = max(0.0, cap - spent)
 
     if effective_dry_run or not getattr(config, "GATE_API_KEY", ""):
@@ -149,5 +200,5 @@ def get_available_usdt(
 
     balance = fetch_with_retry(lambda: exchange.fetch_balance())
     usdt_info = balance.get("USDT") or {}
-    free_usdt = float(usdt_info.get("free", 0.0))
+    free_usdt = float(usdt_info.get("free", 0.0) or 0.0)
     return min(remaining_cap, free_usdt)

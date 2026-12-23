@@ -30,6 +30,32 @@ def compute_rsi(values: list[float], period: int = 14) -> float:
     return float(100.0 - (100.0 / (1.0 + rs)))
 
 
+def get_dynamic_order_usdt(config_mod, state: dict, live_usdt: float, signal: str) -> float:
+    max_cap = float(getattr(config_mod, "MAX_TOTAL_ALLOCATION_USDT", live_usdt))
+    pool = float(state.get("budget_pool_usdt") or 0.0)
+
+    if not state.get("in_position") or pool <= 0:
+        pool = max(0.0, min(float(live_usdt), max_cap))
+        state["budget_pool_usdt"] = pool
+
+    ratios = {
+        "BUY": float(getattr(config_mod, "INITIAL_ALLOC_RATIO", 0.50)),
+        "DCA1": float(getattr(config_mod, "DCA1_ALLOC_RATIO", 0.25)),
+        "DCA2": float(getattr(config_mod, "DCA2_ALLOC_RATIO", 0.25)),
+    }
+    ratio = ratios.get(signal, 0.0)
+    if ratio <= 0:
+        return 0.0
+
+    spent = float(state.get("total_spent_usdt", 0.0) or 0.0)
+    remaining_cap = max(0.0, pool - spent)
+    target = pool * ratio
+    order_usdt = min(target, remaining_cap, float(live_usdt))
+
+    min_cost = float(getattr(config_mod, "MIN_COST_FALLBACK_USDT", 5.0))
+    return round(order_usdt, 2) if order_usdt >= min_cost else 0.0
+
+
 def evaluate_market(ohlcv_15m: list, ohlcv_1h: list) -> dict:
     if not ohlcv_15m or not ohlcv_1h:
         fallback_price = float(ohlcv_15m[-1][4]) if ohlcv_15m else 0.0
@@ -82,7 +108,8 @@ def evaluate_market(ohlcv_15m: list, ohlcv_1h: list) -> dict:
         score += 10.0
 
     confidence = min(score, 100.0)
-    signal = "BUY" if (htf_trend == "BULLISH" and confidence >= 70.0) else "HOLD"
+    min_conf = float(getattr(config, "MIN_BUY_CONFIDENCE", 70.0))
+    signal = "BUY" if (htf_trend == "BULLISH" and confidence >= min_conf) else "HOLD"
 
     return {
         "live_price": live_price,
@@ -112,12 +139,24 @@ def evaluate_signal(
             state["highest_price"] = live_price
             highest = live_price
 
-        trail_drop = float(getattr(config, "TRAILING_STOP_PCT", 0.02))
+        trail_start = float(getattr(config, "TRAILING_START_PCT", 0.020))
+        trail_drop = float(getattr(config, "TRAILING_DROP_PCT", 0.008))
+        fixed_tp = float(getattr(config, "FIXED_TP_PCT", 0.025))
+
+        # 1. Trailing activation
+        if avg_entry > 0 and not state.get("trailing_active"):
+            if live_price >= avg_entry * (1 + trail_start):
+                state["trailing_active"] = True
+
+        # 2. Sell conditions: Trailing pullback or Fixed TP
         if state.get("trailing_active") and highest > 0 and live_price <= highest * (1 - trail_drop):
             info["signal"] = "SELL"
+        elif avg_entry > 0 and live_price >= avg_entry * (1 + fixed_tp):
+            info["signal"] = "SELL"
+        # 3. DCA conditions
         elif avg_entry > 0:
-            dca1_drop = float(getattr(config, "DCA1_DROP_PCT", 0.03))
-            dca2_drop = float(getattr(config, "DCA2_DROP_PCT", 0.06))
+            dca1_drop = float(getattr(config, "DCA1_DROP_PCT", 0.05))
+            dca2_drop = float(getattr(config, "DCA2_DROP_PCT", 0.10))
             if not state.get("dca1_done") and live_price <= avg_entry * (1 - dca1_drop):
                 info["signal"] = "DCA1"
             elif not state.get("dca2_done") and live_price <= avg_entry * (1 - dca2_drop):
@@ -196,6 +235,7 @@ def execute_sell(
     state["qty"] = 0.0
     state["avg_entry_price"] = 0.0
     state["total_spent_usdt"] = 0.0
+    state["budget_pool_usdt"] = 0.0
     state["dca1_done"] = False
     state["dca2_done"] = False
     state["trailing_active"] = False

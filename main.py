@@ -52,14 +52,31 @@ print(f"BOOT main.py (PORT={BOUND_PORT}, cwd={os.getcwd()})", flush=True)
 # 2. Import bot modules and surface any startup error clearly
 try:
     import config
+    import exchange_client
     from exchange_client import create_exchange, get_available_usdt, get_ticker_price
     from notifier import send_telegram_message
     from state_manager import default_state, load_state, save_state
-    from strategy import evaluate_signal, execute_buy, execute_sell
+    from strategy import evaluate_signal, execute_buy, execute_sell, get_dynamic_order_usdt
 except (ImportError, AttributeError) as exc:
     print(f"STARTUP IMPORT ERROR: {exc}", flush=True)
     traceback.print_exc()
     sys.exit(1)
+
+
+def _fetch_ohlcv_safe(exchange, symbol: str, timeframe: str, limit: int = 60) -> list:
+    for fn_name in ("fetch_ohlcv", "get_ohlcv"):
+        fn = getattr(exchange_client, fn_name, None)
+        if callable(fn):
+            try:
+                return fn(exchange, symbol, timeframe, limit) or []
+            except Exception:
+                pass
+    if hasattr(exchange, "fetch_ohlcv"):
+        try:
+            return exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit) or []
+        except Exception:
+            pass
+    return []
 
 
 def run_bot():
@@ -68,6 +85,8 @@ def run_bot():
     symbol = getattr(config, "SYMBOL", "SOL/USDT")
     dry_run = bool(getattr(config, "DRY_RUN", True))
     interval = int(getattr(config, "LOOP_INTERVAL_SEC", 60))
+    tf_15m = getattr(config, "TIMEFRAME_15M", "15m")
+    tf_1h = getattr(config, "TIMEFRAME_1H", "1h")
 
     print(f"Bot loop started (symbol={symbol}, dry_run={dry_run})", flush=True)
     send_telegram_message(f"SpotTrade started on {symbol} (DRY_RUN={dry_run})")
@@ -76,7 +95,10 @@ def run_bot():
         try:
             price = get_ticker_price(exchange, symbol)
             available_usdt = get_available_usdt(exchange, state=state, dry_run=dry_run)
-            signal_info = evaluate_signal(state, price)
+            ohlcv_15m = _fetch_ohlcv_safe(exchange, symbol, tf_15m, limit=60)
+            ohlcv_1h = _fetch_ohlcv_safe(exchange, symbol, tf_1h, limit=60)
+
+            signal_info = evaluate_signal(state, price, ohlcv_15m=ohlcv_15m, ohlcv_1h=ohlcv_1h)
             signal = signal_info.get("signal", "HOLD") if isinstance(signal_info, dict) else str(signal_info)
 
             print(
@@ -86,14 +108,25 @@ def run_bot():
             )
 
             if signal in ("BUY", "DCA1", "DCA2") and available_usdt > 0:
-                order_usdt = min(float(getattr(config, "ORDER_USDT", 10.0)), available_usdt)
-                res = execute_buy(exchange, state, price, order_usdt, signal=signal, dry_run=dry_run)
-                if res.get("executed"):
-                    save_state(state)
+                if getattr(config, "USE_DYNAMIC_ALLOCATION", True):
+                    order_usdt = get_dynamic_order_usdt(config, state, available_usdt, signal)
+                else:
+                    order_usdt = min(float(getattr(config, "ORDER_USDT", 15.0)), available_usdt)
+
+                if order_usdt > 0:
+                    res = execute_buy(exchange, state, price, order_usdt, signal=signal, dry_run=dry_run)
+                    if res.get("executed"):
+                        save_state(state)
+                        send_telegram_message(
+                            f"BUY ({signal}) {symbol}: qty={res.get('qty'):.4f}, usdt={res.get('usdt'):.2f}, dry_run={dry_run}"
+                        )
             elif signal == "SELL" and state.get("in_position"):
                 res = execute_sell(exchange, state, price, reason="SELL", dry_run=dry_run)
                 if res.get("executed"):
                     save_state(state)
+                    send_telegram_message(
+                        f"SELL {symbol}: qty={res.get('qty'):.4f}, proceeds={res.get('usdt'):.2f}, dry_run={dry_run}"
+                    )
         except Exception as exc:
             print(f"LOOP ERROR: {exc}", flush=True)
             traceback.print_exc()

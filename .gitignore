@@ -1,0 +1,6 @@
+﻿.venv/
+__pycache__/
+*.pyc
+.env
+spot_bot_state.json
+spot_profit_history.json

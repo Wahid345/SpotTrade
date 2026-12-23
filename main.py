@@ -84,19 +84,30 @@ def run_bot():
     exchange = create_exchange()
     symbol = getattr(config, "SYMBOL", "SOL/USDT")
     dry_run = bool(getattr(config, "DRY_RUN", True))
-    interval = int(getattr(config, "LOOP_INTERVAL_SEC", 60))
+    loop_interval = int(getattr(config, "LOOP_INTERVAL_SEC", 30))
+    pos_interval = int(getattr(config, "POSITION_CHECK_INTERVAL_SEC", 5))
     tf_15m = getattr(config, "TIMEFRAME_15M", "15m")
     tf_1h = getattr(config, "TIMEFRAME_1H", "1h")
+
+    last_full_check = 0.0
+    ohlcv_15m, ohlcv_1h = [], []
+    available_usdt = 0.0
 
     print(f"Bot loop started (symbol={symbol}, dry_run={dry_run})", flush=True)
     send_telegram_message(f"SpotTrade started on {symbol} (DRY_RUN={dry_run})")
 
     while True:
         try:
+            now = time.time()
+            in_pos = bool(state.get("in_position", False))
             price = get_ticker_price(exchange, symbol)
-            available_usdt = get_available_usdt(exchange, state=state, dry_run=dry_run)
-            ohlcv_15m = _fetch_ohlcv_safe(exchange, symbol, tf_15m, limit=60)
-            ohlcv_1h = _fetch_ohlcv_safe(exchange, symbol, tf_1h, limit=60)
+
+            # ৩০ সেকেন্ডে একবার পুরো ডেটা (OHLCV + Balance) আনবে
+            if (now - last_full_check >= loop_interval) or not in_pos:
+                available_usdt = get_available_usdt(exchange, state=state, dry_run=dry_run)
+                ohlcv_15m = _fetch_ohlcv_safe(exchange, symbol, tf_15m, limit=60)
+                ohlcv_1h = _fetch_ohlcv_safe(exchange, symbol, tf_1h, limit=60)
+                last_full_check = now
 
             signal_info = evaluate_signal(state, price, ohlcv_15m=ohlcv_15m, ohlcv_1h=ohlcv_1h)
             signal = signal_info.get("signal", "HOLD") if isinstance(signal_info, dict) else str(signal_info)
@@ -117,6 +128,7 @@ def run_bot():
                     res = execute_buy(exchange, state, price, order_usdt, signal=signal, dry_run=dry_run)
                     if res.get("executed"):
                         save_state(state)
+                        available_usdt = get_available_usdt(exchange, state=state, dry_run=dry_run)
                         send_telegram_message(
                             f"BUY ({signal}) {symbol}: qty={res.get('qty'):.4f}, usdt={res.get('usdt'):.2f}, dry_run={dry_run}"
                         )
@@ -124,6 +136,7 @@ def run_bot():
                 res = execute_sell(exchange, state, price, reason="SELL", dry_run=dry_run)
                 if res.get("executed"):
                     save_state(state)
+                    available_usdt = get_available_usdt(exchange, state=state, dry_run=dry_run)
                     send_telegram_message(
                         f"SELL {symbol}: qty={res.get('qty'):.4f}, proceeds={res.get('usdt'):.2f}, dry_run={dry_run}"
                     )
@@ -131,7 +144,9 @@ def run_bot():
             print(f"LOOP ERROR: {exc}", flush=True)
             traceback.print_exc()
 
-        time.sleep(interval)
+        # পজিশন থাকলে ৫ সেকেন্ড, না থাকলে ৩০ সেকেন্ড ঘুম
+        sleep_sec = pos_interval if state.get("in_position") else loop_interval
+        time.sleep(sleep_sec)
 
 
 if __name__ == "__main__":

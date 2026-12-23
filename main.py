@@ -51,11 +51,11 @@ print(f"BOOT main.py (PORT={BOUND_PORT}, cwd={os.getcwd()})", flush=True)
 # 2. Import bot modules and surface any startup error clearly
 try:
     import config
-    from exchange import create_exchange, get_available_usdt, get_ticker_price
+    from exchange_client import create_exchange, get_available_usdt, get_ticker_price
+    from notifier import send_telegram_message
     from state_manager import default_state, load_state, save_state
     from strategy import evaluate_signal, execute_buy, execute_sell
-    from telegram_notifier import send_telegram_message
-except Exception:
-    print("STARTUP IMPORT ERROR:", flush=True)
+except (ImportError, AttributeError) as exc:
+    print(f"STARTUP IMPORT ERROR: {exc}", flush=True)
     traceback.print_exc()
     sys.exit(1)

@@ -1,35 +1,57 @@
-import time
+import os
+from typing import Any
 import requests
 import config
 
 
-def send_alert(message: str, retries: int = 2) -> bool:
-    token = (getattr(config, "TELEGRAM_BOT_TOKEN", "") or "").strip()
-    chat_id = (getattr(config, "TELEGRAM_CHAT_ID", "") or "").strip()
-    if not token or not chat_id:
-        print("[TG WARN] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-        return False
+class TelegramNotifier:
+    """Sends alerts via Telegram Bot API without crashing the trading loop."""
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": message}
+    def __init__(
+        self,
+        token: str | None = None,
+        chat_id: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.token = (
+            token
+            if token is not None
+            else (getattr(config, "TELEGRAM_BOT_TOKEN", "") or os.getenv("TELEGRAM_BOT_TOKEN", ""))
+        ).strip()
+        self.chat_id = (
+            chat_id
+            if chat_id is not None
+            else (getattr(config, "TELEGRAM_CHAT_ID", "") or os.getenv("TELEGRAM_CHAT_ID", ""))
+        ).strip()
+        self.timeout = timeout
 
-    for attempt in range(retries + 1):
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+    def send_message(self, text: str, parse_mode: str | None = None) -> bool:
+        if not self.is_configured:
+            return False
+
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        payload: dict[str, Any] = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+
         try:
-            resp = requests.post(url, json=payload, timeout=(5, 20))
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("ok"):
-                    return True
-                print(f"[TG WARN] API not ok: {data}")
-                return False
+            resp = requests.post(url, json=payload, timeout=self.timeout)
+            return resp.ok
+        except Exception as exc:
+            print(f"Telegram notify failed: {exc}", flush=True)
+            return False
 
-            print(f"[TG WARN] HTTP {resp.status_code}: {resp.text[:200]}")
-            if resp.status_code in (400, 401, 403, 404):
-                return False
-        except requests.RequestException as exc:
-            print(f"[TG WARN] Attempt {attempt + 1}/{retries + 1} failed: {exc}")
 
-        if attempt < retries:
-            time.sleep(1.5 * (attempt + 1))
+_default_notifier = TelegramNotifier()
 
-    return False
+
+def send_telegram_message(text: str, parse_mode: str | None = None) -> bool:
+    return _default_notifier.send_message(text=text, parse_mode=parse_mode)

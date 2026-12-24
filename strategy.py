@@ -135,6 +135,9 @@ def evaluate_signal(
     highest = float(state.get("highest_price", live_price) or live_price)
 
     if in_pos:
+        # পজিশন থাকলে নতুন BUY কখনোই পাস হবে না
+        info["signal"] = "HOLD"
+
         if live_price > highest:
             state["highest_price"] = live_price
             highest = live_price
@@ -163,7 +166,6 @@ def evaluate_signal(
                 info["signal"] = "DCA2"
 
     return info
-
 
 def execute_buy(
     exchange,

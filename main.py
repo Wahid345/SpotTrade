@@ -44,7 +44,27 @@ def start_health_immediately() -> int:
     thread.start()
     return port
 
+def _self_ping_loop(url: str, interval_sec: int = 600):
+    # সার্ভার পুরোপুরি চালু হওয়ার জন্য শুরুতে একটু অপেক্ষা
+    time.sleep(30)
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                print(f"SELF-PING OK ({resp.status}) -> {url}", flush=True)
+        except Exception as exc:
+            print(f"SELF-PING FAILED -> {url}: {exc}", flush=True)
+        time.sleep(interval_sec)
 
+
+def start_self_ping():
+    url = os.environ.get("SELF_PING_URL", "https://spottrade.onrender.com/health").strip()
+    interval = int(os.environ.get("SELF_PING_INTERVAL_SEC", "600"))  # ১০ মিনিট (৬০০ সেকেন্ড)
+    if url:
+        thread = threading.Thread(target=_self_ping_loop, args=(url, interval), daemon=True)
+        thread.start()
+        print(f"Self-ping enabled every {interval}s -> {url}", flush=True)
+
+        
 # 1. Bind the port before any bot imports or config parsing
 BOUND_PORT = start_health_immediately()
 print(f"BOOT main.py (PORT={BOUND_PORT}, cwd={os.getcwd()})", flush=True)
